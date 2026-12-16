@@ -1,52 +1,93 @@
-// Minimal app-shell service worker. Only same-origin GET requests are handled;
-// audio/video/API traffic (cross-origin) is never intercepted or cached.
-const CACHE = 'hybrid-music-shell-v1';
-const SHELL = ['./', './manifest.webmanifest', './icon.svg'];
+
+// Hybrid Music — isolated app-shell service worker
+
+const CACHE = 'hybrid-music-shell-v2';
+const CACHE_PREFIX = 'hybrid-music-shell-';
+
+const BASE_URL = self.registration.scope;
+const SHELL = [
+  BASE_URL,
+  new URL('manifest.webmanifest', BASE_URL).href,
+  new URL('icon.svg', BASE_URL).href,
+];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  event.waitUntil(
+    caches.open(CACHE)
+      .then((cache) => cache.addAll(SHELL))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) =>
+              key.startsWith(CACHE_PREFIX) && key !== CACHE
+            )
+            .map((key) => caches.delete(key))
+        )
+      )
       .then(() => self.clients.claim())
   );
 });
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+
   if (req.method !== 'GET') return;
+
   const url = new URL(req.url);
+
+  // Never intercept external APIs or media providers.
   if (url.origin !== self.location.origin) return;
 
+  // Only handle requests inside this app's deployment path.
+  if (!url.href.startsWith(BASE_URL)) return;
+
   if (req.mode === 'navigate') {
-    // Network first so updates show up; fall back to the cached shell offline.
     event.respondWith(
       fetch(req)
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put('./', copy));
-          return res;
+        .then((response) => {
+          if (response.ok) {
+            const copy = response.clone();
+
+            caches.open(CACHE).then((cache) =>
+              cache.put(BASE_URL, copy)
+            );
+          }
+
+          return response;
         })
-        .catch(() => caches.match('./'))
+        .catch(async () => {
+          const cache = await caches.open(CACHE);
+          return (
+            await cache.match(BASE_URL)
+          ) || Response.error();
+        })
     );
+
     return;
   }
 
-  // Static assets: stale-while-revalidate.
+  // App-specific cache only.
   event.respondWith(
-    caches.match(req).then((cached) => {
+    caches.open(CACHE).then(async (cache) => {
+      const cached = await cache.match(req);
+
       const network = fetch(req)
-        .then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE).then((c) => c.put(req, copy));
+        .then((response) => {
+          if (response.ok && response.type === 'basic') {
+            cache.put(req, response.clone());
           }
-          return res;
+
+          return response;
         })
-        .catch(() => cached);
+        .catch(() => cached || Response.error());
+
       return cached || network;
     })
   );
